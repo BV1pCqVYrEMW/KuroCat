@@ -678,6 +678,8 @@ static FRONTMOST_WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
 static FRONTMOST_APP_CACHE: OnceLock<RwLock<MacFrontmostApp>> = OnceLock::new();
 static DISPLAY_SLEEPING: AtomicBool = AtomicBool::new(false);
 static DISPLAY_SLEEP_WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
+static DISPLAY_SLEEP_TRACKER: std::sync::Mutex<crate::MacDisplaySleepTracker> =
+    std::sync::Mutex::new(crate::MacDisplaySleepTracker::new());
 
 /// Lock-free O(1) check of whether macOS displays are asleep or the user session is locked (#161).
 #[inline]
@@ -685,15 +687,43 @@ pub fn is_display_sleeping() -> bool {
     DISPLAY_SLEEPING.load(Ordering::Acquire)
 }
 
-/// Observes macOS display sleep, system sleep, and screen-lock / fast-user-switch transitions so
-/// background watchers and the WebView render loop suspend immediately at 0 FPS and release idle
-/// caches whenever the screen is off (#161).
+fn apply_display_sleep_transition(
+    app: &AppHandle,
+    update: impl FnOnce(&mut crate::MacDisplaySleepTracker) -> Option<bool>,
+) {
+    let transition = DISPLAY_SLEEP_TRACKER
+        .lock()
+        .ok()
+        .and_then(|mut guard| update(&mut guard));
+    let Some(sleeping) = transition else {
+        return;
+    };
+    DISPLAY_SLEEPING.store(sleeping, Ordering::Release);
+    let _ = app.emit_to("main", "kuro-display-sleep", sleeping);
+    if sleeping {
+        trim_idle_memory(app, true);
+    }
+}
+
+/// Observes macOS display sleep, system sleep, fast-user-switch, and lock-screen
+/// (`com.apple.screenIsLocked` / `com.apple.screenIsUnlocked`) transitions so background watchers
+/// and the WebView render loop suspend immediately at 0 FPS and release idle caches whenever the
+/// screen is off or locked, without falsely waking while still on the lock screen (#161).
 pub fn ensure_display_sleep_watcher_on_main(app: &AppHandle) {
+    use objc2::msg_send;
+    use objc2::runtime::AnyClass;
+
     if DISPLAY_SLEEP_WATCHER_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
-    let sleep_app = app.clone();
-    let wake_app = app.clone();
+    let app_screens_sleep = app.clone();
+    let app_system_sleep = app.clone();
+    let app_session_resign = app.clone();
+    let app_screens_wake = app.clone();
+    let app_system_wake = app.clone();
+    let app_session_active = app.clone();
+    let app_screen_lock = app.clone();
+    let app_screen_unlock = app.clone();
     objc2::rc::autoreleasepool(|_| {
         let center = NSWorkspace::sharedWorkspace().notificationCenter();
         let screens_sleep = NSString::from_str("NSWorkspaceScreensDidSleepNotification");
@@ -701,38 +731,86 @@ pub fn ensure_display_sleep_watcher_on_main(app: &AppHandle) {
         let session_resign = NSString::from_str("NSWorkspaceSessionDidResignActiveNotification");
         let screens_wake = NSString::from_str("NSWorkspaceScreensDidWakeNotification");
 
-        let on_sleep = RcBlock::new(move |_: NonNull<NSNotification>| {
-            if !DISPLAY_SLEEPING.swap(true, Ordering::AcqRel) {
-                let _ = sleep_app.emit_to("main", "kuro-display-sleep", true);
-            }
-            trim_idle_memory(&sleep_app, true);
+        let on_screens_sleep = RcBlock::new(move |_: NonNull<NSNotification>| {
+            apply_display_sleep_transition(&app_screens_sleep, |tr| tr.on_screens_sleep());
         });
-        let on_wake = RcBlock::new(move |_: NonNull<NSNotification>| {
-            if DISPLAY_SLEEPING.swap(false, Ordering::AcqRel) {
-                let _ = wake_app.emit_to("main", "kuro-display-sleep", false);
-            }
+        let on_system_sleep = RcBlock::new(move |_: NonNull<NSNotification>| {
+            apply_display_sleep_transition(&app_system_sleep, |tr| tr.on_system_sleep());
         });
-        // NSWorkspace's notification center retains these observers for the lifetime of the app.
+        let on_session_resign = RcBlock::new(move |_: NonNull<NSNotification>| {
+            apply_display_sleep_transition(&app_session_resign, |tr| tr.on_session_resign());
+        });
+        let on_screens_wake = RcBlock::new(move |_: NonNull<NSNotification>| {
+            apply_display_sleep_transition(&app_screens_wake, |tr| tr.on_screens_wake());
+        });
+        let on_system_wake = RcBlock::new(move |_: NonNull<NSNotification>| {
+            apply_display_sleep_transition(&app_system_wake, |tr| tr.on_system_wake());
+        });
+        let on_session_active = RcBlock::new(move |_: NonNull<NSNotification>| {
+            apply_display_sleep_transition(&app_session_active, |tr| tr.on_session_become_active());
+        });
+        let on_screen_lock = RcBlock::new(move |_: NonNull<NSNotification>| {
+            apply_display_sleep_transition(&app_screen_lock, |tr| tr.on_screen_lock());
+        });
+        let on_screen_unlock = RcBlock::new(move |_: NonNull<NSNotification>| {
+            apply_display_sleep_transition(&app_screen_unlock, |tr| tr.on_screen_unlock());
+        });
+        // NSWorkspace & NSDistributedNotificationCenter retain these observers for the app's lifetime.
         unsafe {
-            for name in [&*screens_sleep, &*will_sleep, &*session_resign] {
-                center.addObserverForName_object_queue_usingBlock(
-                    Some(name),
-                    None,
-                    Some(&NSOperationQueue::mainQueue()),
-                    &on_sleep,
-                );
-            }
-            for name in [
-                &*screens_wake,
-                NSWorkspaceDidWakeNotification,
-                NSWorkspaceSessionDidBecomeActiveNotification,
-            ] {
-                center.addObserverForName_object_queue_usingBlock(
-                    Some(name),
-                    None,
-                    Some(&NSOperationQueue::mainQueue()),
-                    &on_wake,
-                );
+            center.addObserverForName_object_queue_usingBlock(
+                Some(&*screens_sleep),
+                None,
+                Some(&NSOperationQueue::mainQueue()),
+                &on_screens_sleep,
+            );
+            center.addObserverForName_object_queue_usingBlock(
+                Some(&*will_sleep),
+                None,
+                Some(&NSOperationQueue::mainQueue()),
+                &on_system_sleep,
+            );
+            center.addObserverForName_object_queue_usingBlock(
+                Some(&*session_resign),
+                None,
+                Some(&NSOperationQueue::mainQueue()),
+                &on_session_resign,
+            );
+            center.addObserverForName_object_queue_usingBlock(
+                Some(&*screens_wake),
+                None,
+                Some(&NSOperationQueue::mainQueue()),
+                &on_screens_wake,
+            );
+            center.addObserverForName_object_queue_usingBlock(
+                Some(NSWorkspaceDidWakeNotification),
+                None,
+                Some(&NSOperationQueue::mainQueue()),
+                &on_system_wake,
+            );
+            center.addObserverForName_object_queue_usingBlock(
+                Some(NSWorkspaceSessionDidBecomeActiveNotification),
+                None,
+                Some(&NSOperationQueue::mainQueue()),
+                &on_session_active,
+            );
+            if let Some(dist_cls) = AnyClass::get(c"NSDistributedNotificationCenter") {
+                let dist_ptr: *const NSNotificationCenter = msg_send![dist_cls, defaultCenter];
+                if let Some(dist_center) = dist_ptr.as_ref() {
+                    let screen_locked = NSString::from_str("com.apple.screenIsLocked");
+                    let screen_unlocked = NSString::from_str("com.apple.screenIsUnlocked");
+                    dist_center.addObserverForName_object_queue_usingBlock(
+                        Some(&*screen_locked),
+                        None,
+                        Some(&NSOperationQueue::mainQueue()),
+                        &on_screen_lock,
+                    );
+                    dist_center.addObserverForName_object_queue_usingBlock(
+                        Some(&*screen_unlocked),
+                        None,
+                        Some(&NSOperationQueue::mainQueue()),
+                        &on_screen_unlock,
+                    );
+                }
             }
         }
     });

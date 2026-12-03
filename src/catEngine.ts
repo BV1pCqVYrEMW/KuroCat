@@ -33,11 +33,61 @@ import {
 } from './tailKeyTypes';
 import type { CatNameTagConfig } from './catNameTag';
 import { CatNameTag2D } from './catNameTag2d';
+import { computeAnchoredScreenGaze, type ScreenGazeAnchorPoint } from './obsEyeAnchor';
 import { computeBodySpotTransform, computeDesktop2DViewportTransform } from './cat2dMath';
+import { drawGoldenCrown2D } from './fishing2dCrown';
 
 export const LOGICAL_W = 420;
 export const LOGICAL_H = 440;
 export type CatBreed = 'black' | 'ragdoll' | 'dafeiyu';
+
+export interface Fishing2DPose {
+  headTilt?: number;
+  eyeLookX?: number;
+  eyeLookY?: number;
+  faceTurnX?: number;
+  happy?: boolean;
+  curious?: number;
+  cross?: number;
+  hopY?: number;
+  tailBoost?: number;
+}
+
+export interface Fishing2DRenderContext {
+  ctx: CanvasRenderingContext2D;
+  logicalW: number;
+  logicalH: number;
+  isDaFeiYu?: boolean;
+  catCenterX: number;
+  catBaseY: number;
+  catShiftY: number;
+  headX: number;
+  headY: number;
+  crownX: number;
+  crownY: number;
+  headTilt: number;
+  faceTurnX: number;
+  leftShoulder: { x: number; y: number };
+  rightShoulder: { x: number; y: number };
+  breath: number;
+  dt: number;
+  drawArm: (
+    side: 'left' | 'right',
+    sx: number,
+    sy: number,
+    px: number,
+    py: number,
+    squash?: number,
+  ) => void;
+}
+
+export interface Fishing2DHook {
+  catOffsetY?: number;
+  step?: (dt: number) => Fishing2DPose | void;
+  drawBackground: (rc: Fishing2DRenderContext) => void;
+  drawHeadOverlay?: (rc: Fishing2DRenderContext) => void;
+  drawForeground: (rc: Fishing2DRenderContext) => void;
+}
 export {
   DEFAULT_TAIL_KEY_IDS,
   TAIL_KEY_PRESETS,
@@ -272,6 +322,7 @@ export class KuroCatEngine {
   public onAfterRender: (() => void) | null = null;
   public catBreed: CatBreed = 'black';
   public customSkin: ResolvedSkin | null = null;
+  private crownVisible = false;
   private whiteKeyboard = false;
   private readonly pad = new Trackpad();
   private readonly padWidth = 80;
@@ -345,6 +396,7 @@ export class KuroCatEngine {
   private renderScale = 1.0;
   private chromaKeyBg: string | null = null;
   private embedded = false;
+  private allowDeepSleepFreeze = true;
   private dafeiyu = new DaFeiYuRenderer();
   private readonly nameTag2d = new CatNameTag2D();
   private catTail = {
@@ -367,6 +419,7 @@ export class KuroCatEngine {
   private lastMouseNX = 0.5;
   private hasGlobalScreenCursor = false;
   private eyeGazeMode: 'screen' | 'window' = 'screen';
+  private screenGazeAnchor: ScreenGazeAnchorPoint | null = null;
   private lastDt = 1 / 60;
   public onTreatUpdate: ((status: TreatStatusSnapshot) => void) | null = null;
   private treatActive = false;
@@ -466,6 +519,11 @@ export class KuroCatEngine {
     this.isCross = false;
     this.annoy = 0;
     this.idleAct = null;
+    this.petEnergy = 0;
+    this.chinScratchEnergy = 0;
+    this.boopUntil = -10000;
+    this.petStrokeCount = 0;
+    this.petStrokeTravel = 0;
     this.treatActive = true;
     this.treatAmount = 1.0;
     this.treatPhase = 'tracking';
@@ -1368,6 +1426,7 @@ export class KuroCatEngine {
   }
 
   public onCatTapAtClientPoint(clientX: number, clientY: number): CatHitZone {
+    if (this.treatActive) return null;
     const zone = this.hitTestCatZoneAtClientPoint(clientX, clientY);
     if (!zone || this.privacyMode) return zone;
     this.applyRemoteTap(zone);
@@ -1375,7 +1434,7 @@ export class KuroCatEngine {
   }
 
   public applyRemoteTap(zone: PetTapZone): void {
-    if (!zone || this.privacyMode) return;
+    if (!zone || this.privacyMode || this.treatActive) return;
     if (zone === 'tail') {
       this.triggerTailPokeDemo();
     } else if (zone === 'nose' || zone === 'head' || zone === 'chin') {
@@ -1398,7 +1457,7 @@ export class KuroCatEngine {
   }
 
   public applyRemotePet(zone: 'head' | 'chin', _petX = 0): void {
-    if (this.privacyMode) return;
+    if (this.privacyMode || this.treatActive) return;
     const now = performance.now();
     if (zone === 'chin' && this.catBreed !== 'dafeiyu') {
       this.chinScratchEnergy = Math.min(1.4, Math.max(this.chinScratchEnergy + 0.42, 0.92));
@@ -1800,6 +1859,7 @@ export class KuroCatEngine {
   }
 
   public onGamepadState(state: GamepadInputState): void {
+    if (this.fishing2dHook) return;
     const lx = Math.max(-1, Math.min(1, Number(state.lx) || 0));
     const ly = Math.max(-1, Math.min(1, Number(state.ly) || 0));
     const rx = Math.max(-1, Math.min(1, Number(state.rx) || 0));
@@ -1944,6 +2004,8 @@ export class KuroCatEngine {
   private mouseVisible = true;
   private tabletActive = false;
   private gamepadActive = false;
+  private fishing2dHook: Fishing2DHook | null = null;
+  private fishing2dPose: Fishing2DPose | null = null;
   private gpTarget: GamepadInputState = { lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0, buttons: 0 };
   private gpSmLx = 0;
   private gpSmLy = 0;
@@ -2187,9 +2249,32 @@ export class KuroCatEngine {
     this.eyeGazeMode = mode === 'window' ? 'window' : 'screen';
   }
 
-  constructor(canvas: HTMLCanvasElement, options?: { embedded?: boolean }) {
+  public setScreenGazeAnchor(anchor: ScreenGazeAnchorPoint | null): void {
+    const next = anchor
+      ? {
+          x: Math.max(0, Math.min(1, Number.isFinite(anchor.x) ? anchor.x : 0.5)),
+          y: Math.max(0, Math.min(1, Number.isFinite(anchor.y) ? anchor.y : 0.5)),
+        }
+      : null;
+    if (this.screenGazeAnchor?.x === next?.x && this.screenGazeAnchor?.y === next?.y) {
+      return;
+    }
+    this.screenGazeAnchor = next;
+    const now = performance.now();
+    this.lastCursorEyeAt = now;
+    if (!this.asleep || this.sleepAmount <= 0.92) {
+      this.wakeAmbient(now);
+    }
+  }
+
+  constructor(
+    canvas: HTMLCanvasElement,
+    options?: { embedded?: boolean; allowDeepSleepFreeze?: boolean },
+  ) {
     this.canvas = canvas;
     this.embedded = Boolean(options?.embedded);
+    this.allowDeepSleepFreeze =
+      options?.allowDeepSleepFreeze !== undefined ? Boolean(options.allowDeepSleepFreeze) : !this.embedded;
     this.isMacDesktop =
       !this.embedded &&
       typeof navigator !== 'undefined' &&
@@ -2348,6 +2433,67 @@ export class KuroCatEngine {
     }
   }
 
+  public setCrownVisible(visible: boolean): void {
+    const next = Boolean(visible);
+    if (next !== this.crownVisible) {
+      this.crownVisible = next;
+      this.wakeAction();
+    }
+  }
+
+  public setFishing2DHook(hook: Fishing2DHook | null): void {
+    this.fishing2dHook = hook;
+    this.fishing2dPose = null;
+    if (hook) {
+      this.petEnergy = 0;
+      this.squintAmount = 0;
+      this.chinScratchEnergy = 0;
+      this.chinAmount = 0;
+      this.treatBlissAmt = 0;
+      this.isCross = false;
+      this.crossAmount = 0;
+      this.curiousAmount = 0;
+      this.idleAct = null;
+      this.asleep = false;
+      this.sleepAmount = 0;
+      this.heldKeys.clear();
+      this.recentKeyTimes.length = 0;
+      this.lastAnyKeyAt = -10000;
+      this.lastMouseMoveAt = -10000;
+      this.mouseLeftDown = false;
+      this.mouseRightDown = false;
+      this.mouseMiddleDown = false;
+      this.bubbles = [];
+      this.mouseBadges = [];
+      this.typingEnergy = 0;
+      this.typingHunch = 0;
+      this.typingSway = 0;
+      this.typingSwayVel = 0;
+      this.strikeRock = 0;
+      this.strikeRockVel = 0;
+      this.bodyBob = 0;
+      this.kbBounce = 0;
+      this.spineLean = 0;
+      this.leftPaw.mode = 'idle';
+      this.rightPaw.mode = 'idle';
+      this.resetPetStrokes();
+      this.catTail.active = false;
+      this.catTail.reach = 0;
+      this.catTail.patAt = -10000;
+      this.catTail.tapAt = -10000;
+      this.catTail.heldVks.clear();
+      this.catTailHeldAt.clear();
+      this.lastActionAt = performance.now();
+    }
+    this.wakeAction();
+  }
+
+  public getLogicalViewportTransform(): { offsetX: number; offsetY: number; uniformScale: number; dpr: number } {
+    const t = this.getViewportTransform();
+    const dpr = this.canvas.clientWidth > 0 ? this.canvas.width / this.canvas.clientWidth : 1;
+    return { ...t, dpr };
+  }
+
   private computePacingTier(now: number): RenderPacingTier {
     const wakeElapsed = now - this.wakeAt;
     const peekTransitioning =
@@ -2392,6 +2538,7 @@ export class KuroCatEngine {
       this.tailGlanceAmount > 0.02 ||
       this.tailYowlAmount > 0.02 ||
       this.treatActive ||
+      Boolean(this.fishing2dHook) ||
       this.treatPopScale > 0.01 ||
       this.treatBlissAmt > 0.01 ||
       peekTransitioning ||
@@ -2566,7 +2713,7 @@ export class KuroCatEngine {
       if (this.deepSleepSinceMs === 0) this.deepSleepSinceMs = now;
       const sleepDur = Math.max(0, now - this.deepSleepSinceMs);
       if (
-        !this.embedded &&
+        this.allowDeepSleepFreeze &&
         sleepDur >= DEEP_SLEEP_ZERO_FPS_AFTER_MS &&
         this.sleepAmount > 0.98 &&
         this.fxParticles.length === 0 &&
@@ -3109,6 +3256,7 @@ export class KuroCatEngine {
   // ---- Input event handlers ----
 
   public onKeyDown(vk: number, repeat: boolean, fromDirectClick = false): void {
+    if (this.fishing2dHook) return;
     if (this.privacyMode) {
       if (!repeat) this.onPrivacyTyping();
       return;
@@ -3331,6 +3479,7 @@ export class KuroCatEngine {
   }
 
   public onKeyUp(vk: number): void {
+    if (this.fishing2dHook) return;
     this.dafeiyu.onKeyUp(vk);
     this.heldKeys.delete(vk);
     if (this.catTail.heldVks.has(vk)) {
@@ -3358,6 +3507,7 @@ export class KuroCatEngine {
   }
 
   public onGlobalMouseMove(nx: number, ny: number): void {
+    if (this.fishing2dHook) return;
     const now = performance.now();
     const moveDelta = Math.hypot(nx - this.lastMouseNX, ny - this.lastMouseNY);
 
@@ -3458,6 +3608,7 @@ export class KuroCatEngine {
   }
 
   public onMouseDown(button: string, point?: PadPoint): void {
+    if (this.fishing2dHook) return;
     if (!this.mouseVisible && !this.tabletActive) return;
     if (this.pad.enabled && !this.tabletActive) this.pad.press(point);
     const now = performance.now();
@@ -3490,6 +3641,7 @@ export class KuroCatEngine {
   }
 
   public onMouseUp(button: string): void {
+    if (this.fishing2dHook) return;
     if (!this.mouseVisible && !this.tabletActive) return;
     this.wakeAction();
     if (button === 'left') {
@@ -3505,6 +3657,7 @@ export class KuroCatEngine {
   }
 
   public onMouseWheel(delta = 0): void {
+    if (this.fishing2dHook) return;
     if (!this.mouseVisible && !this.tabletActive) return;
     const now = performance.now();
     if (this.pad.enabled && !this.tabletActive && delta !== 0) {
@@ -3567,6 +3720,7 @@ export class KuroCatEngine {
   }
 
   public onWindowCursor(relX: number, relY: number, overCat: boolean, input: 'pointer' | 'touch' = 'pointer'): void {
+    if (this.fishing2dHook) return;
     const now = performance.now();
     const cursorDelta = Math.hypot(relX - this.cursorRelX, relY - this.cursorRelY);
     const hasPointerPosition = input === 'pointer';
@@ -3592,7 +3746,7 @@ export class KuroCatEngine {
     this.cursorRelY = relY;
     this.cursorOverCat = effectiveOverCat;
 
-    if (effectiveOverCat && !this.mouseLeftDown && !this.mouseRightDown && now >= this.boopUntil) {
+    if (effectiveOverCat && !this.treatActive && !this.mouseLeftDown && !this.mouseRightDown && now >= this.boopUntil) {
       const now = performance.now();
       const px = relX * this.logicalW;
       const py = relY * this.logicalH;
@@ -3852,13 +4006,27 @@ export class KuroCatEngine {
     while (this.recentKeyTimes.length > 0 && now - this.recentKeyTimes[0] > 950) {
       this.recentKeyTimes.shift();
     }
-    const targetTypingEnergy = Math.min(1, this.recentKeyTimes.length / 7);
+    const fishing2dLocked = Boolean(this.fishing2dHook && !this.privacyMode && !this.treatActive);
+    if (fishing2dLocked) {
+      this.recentKeyTimes.length = 0;
+      this.heldKeys.clear();
+      this.catTail.active = false;
+      this.catTail.reach = 0;
+      this.catTail.heldVks.clear();
+      this.catTailHeldAt.clear();
+      this.bubbles.length = 0;
+      this.mouseBadges.length = 0;
+      this.leftPaw.mode = 'idle';
+      this.rightPaw.mode = 'idle';
+    }
+    const targetTypingEnergy = fishing2dLocked ? 0 : Math.min(1, this.recentKeyTimes.length / 7);
     this.typingEnergy += (targetTypingEnergy - this.typingEnergy) * (1 - Math.exp(-9 * dt));
 
     const isTypingRecently =
-      now - this.lastAnyKeyAt < 650 ||
-      this.heldKeys.size > 0 ||
-      this.catTail.heldVks.size > 0;
+      !fishing2dLocked &&
+      (now - this.lastAnyKeyAt < 650 ||
+        this.heldKeys.size > 0 ||
+        this.catTail.heldVks.size > 0);
     const isCatMode = this.catBreed !== 'dafeiyu';
 
     // 1) Alive cat emotional states: sleep (loaf + Zzz), curious (laser-pointer eyes), annoy -> cross (airplane ears + tail desk-thump),
@@ -4310,14 +4478,24 @@ export class KuroCatEngine {
     let gx = localGx;
     let gy = localGy;
     if (this.eyeGazeMode === 'screen' && this.hasGlobalScreenCursor && !this.embedded) {
-      const screenDx = Math.max(-1, Math.min(1, (this.lastMouseNX - 0.5) * 2));
-      const screenDy = Math.max(-1, Math.min(1, (this.lastMouseNY - 0.5) * 2));
-      const screenGx = Math.tanh(screenDx * 1.15);
-      const screenGy = Math.tanh(screenDy * (screenDy < 0 ? 0.85 : 1.05));
-      const localDist = Math.hypot(localDx, localDy);
-      const localBlend = this.cursorOverCat ? 1 : 1 - smoothstep(0.38, 0.82, localDist);
-      gx = screenGx * (1 - localBlend) + localGx * localBlend;
-      gy = screenGy * (1 - localBlend) + localGy * localBlend;
+      if (this.screenGazeAnchor) {
+        const anchored = computeAnchoredScreenGaze(
+          this.lastMouseNX,
+          this.lastMouseNY,
+          this.screenGazeAnchor,
+        );
+        gx = anchored.gx;
+        gy = anchored.gyDown;
+      } else {
+        const screenDx = Math.max(-1, Math.min(1, (this.lastMouseNX - 0.5) * 2));
+        const screenDy = Math.max(-1, Math.min(1, (this.lastMouseNY - 0.5) * 2));
+        const screenGx = Math.tanh(screenDx * 1.15);
+        const screenGy = Math.tanh(screenDy * (screenDy < 0 ? 0.85 : 1.05));
+        const localDist = Math.hypot(localDx, localDy);
+        const localBlend = this.cursorOverCat ? 1 : 1 - smoothstep(0.38, 0.82, localDist);
+        gx = screenGx * (1 - localBlend) + localGx * localBlend;
+        gy = screenGy * (1 - localBlend) + localGy * localBlend;
+      }
     }
 
     const wakeElapsed = (now - this.wakeAt) / 1000;
@@ -4409,7 +4587,17 @@ export class KuroCatEngine {
     this.earPerkSpring.step(earTarget, dt);
 
     if (this.catBreed === 'dafeiyu') {
-      this.dafeiyu.update(dt, now, this.buildDaFeiYuLayout());
+      if (this.fishing2dHook && !this.treatActive) {
+        this.lastActionAt = now;
+        this.asleep = false;
+        this.sleepAmount = 0;
+        const pose = this.fishing2dHook.step?.(dt) ?? null;
+        this.fishing2dPose = this.privacyMode ? null : pose;
+        this.dafeiyu.stepFishing(dt, now, this.fishing2dPose);
+      } else {
+        this.fishing2dPose = null;
+        this.dafeiyu.update(dt, now, this.buildDaFeiYuLayout());
+      }
     } else {
       // Plan A Gamepad 3-limb coordination: route signature 2D cat tail onto 3rd+ simultaneous control!
       if (this.gamepadActive && !this.privacyMode && !this.asleep && this.peekAmount < 0.22) {
@@ -4445,8 +4633,9 @@ export class KuroCatEngine {
       }
 
       // Update plush cat tail key-patting physics for keys near the tail (and Plan A gamepad 3rd-hand!)
-      if (this.privacyMode || this.asleep) {
+      if (this.privacyMode || this.asleep || fishing2dLocked) {
         this.catTail.active = false;
+        this.catTail.reach = fishing2dLocked ? 0 : this.catTail.reach;
         this.catTail.heldVks.clear();
       }
       const tailAge = Math.max(0, now - this.catTail.tapAt);
@@ -4697,6 +4886,47 @@ export class KuroCatEngine {
 
     this.updatePaw(this.leftPaw, dt, now);
     this.updatePaw(this.rightPaw, dt, now);
+
+    if (this.catBreed === 'dafeiyu') {
+      // DaFeiYu already stepped fishing2dHook above (before dafeiyu.stepFishing)
+    } else if (this.fishing2dHook && !this.treatActive) {
+      const pose = this.fishing2dHook.step?.(dt) ?? null;
+      if (this.privacyMode) {
+        this.fishing2dPose = null;
+      } else {
+        this.lastActionAt = now;
+        this.asleep = false;
+        this.sleepAmount = 0;
+        this.fishing2dPose = pose;
+        if (pose) {
+          if (typeof pose.headTilt === 'number') {
+            this.headTilt = pose.headTilt;
+          }
+          if (typeof pose.eyeLookX === 'number') {
+            this.eyeLookX = pose.eyeLookX;
+          }
+          if (typeof pose.eyeLookY === 'number') {
+            this.eyeLookY = pose.eyeLookY;
+          }
+          if (typeof pose.faceTurnX === 'number') {
+            this.faceTurnX = pose.faceTurnX;
+          }
+          const blissGoal = pose.happy ? 1 : 0;
+          this.treatBlissAmt += (blissGoal - this.treatBlissAmt) * (1 - Math.exp(-14 * dt));
+          if (typeof pose.curious === 'number') {
+            this.curiousAmount += (pose.curious - this.curiousAmount) * (1 - Math.exp(-12 * dt));
+          }
+          if (typeof pose.cross === 'number') {
+            this.crossAmount += (pose.cross - this.crossAmount) * (1 - Math.exp(-12 * dt));
+          }
+          if (typeof pose.tailBoost === 'number' && pose.tailBoost > 0) {
+            this.tailDriftPhase = (this.tailDriftPhase + dt * pose.tailBoost) % (Math.PI * 200);
+          }
+        }
+      }
+    } else {
+      this.fishing2dPose = null;
+    }
 
     const beforeLen = this.bubbles.length;
     this.bubbles = this.bubbles.filter((b) => now - b.createdAt < b.lifetime);
@@ -5039,6 +5269,59 @@ export class KuroCatEngine {
       const now = performance.now();
       const layout = this.buildDaFeiYuLayout();
       const peekP = Math.max(0, Math.min(1, this.peekAmount));
+      const dafeiyuFishingScene = Boolean(this.fishing2dHook && !this.treatActive);
+
+      if (dafeiyuFishingScene && this.fishing2dHook) {
+        const pierFootY = this.catBaseY + (this.fishing2dHook.catOffsetY ?? -42);
+        const m = this.dafeiyu.computeFishingMetrics(
+          now,
+          layout,
+          this.fishing2dPose,
+          this.catCenterX,
+          pierFootY,
+        );
+        const dfRc: Fishing2DRenderContext = {
+          ctx,
+          logicalW: this.logicalW,
+          logicalH: this.logicalH,
+          isDaFeiYu: true,
+          catCenterX: this.catCenterX,
+          catBaseY: pierFootY,
+          catShiftY: 0,
+          headX: m.headX,
+          headY: m.headY,
+          crownX: m.crownX,
+          crownY: m.crownY,
+          headTilt: m.headTilt,
+          faceTurnX: 0,
+          leftShoulder: m.leftShoulder,
+          rightShoulder: m.rightShoulder,
+          breath,
+          dt: this.lastDt,
+          drawArm: (side, sx, sy, px, py, squash = 0) => {
+            this.dafeiyu.drawFishingArm(ctx, side, sx, sy, px, py, squash);
+          },
+        };
+        // Layer 1: Sailboat + water stays visible even in privacy mode (zero keyboard flash!)
+        this.fishing2dHook.drawBackground(dfRc);
+        // Layer 2: DaFeiYu full maid sprite (closes eyes & covers face with chibi hands if privacyMode!)
+        this.dafeiyu.renderFishingBody(
+          ctx,
+          now,
+          layout,
+          this.fishing2dPose,
+          this.catCenterX,
+          pierFootY,
+        );
+        if (!this.privacyMode) {
+          // Layer 3: 2D Straw Hat or 1% Golden Crown + comic sweatdrop & sparkles
+          this.fishing2dHook.drawHeadOverlay?.(dfRc);
+          // Layer 4: Fishing line, bobber, real chibi sailor-sleeve arms, cork rod, spinning reel & 2D catch
+          this.fishing2dHook.drawForeground(dfRc);
+        }
+        ctx.restore();
+        return;
+      }
 
       // Layer 1: BigFish sprite & Live2D eyes (rotated out cleanly from the screen border while peeking)
       ctx.save();
@@ -5049,6 +5332,10 @@ export class KuroCatEngine {
         ctx.translate(-pivotX, -pivotY);
       }
       this.dafeiyu.renderBody(ctx, now, layout, peekP);
+      if (this.crownVisible && !this.privacyMode && !this.treatActive && peekP < 0.35) {
+        const anchor = this.dafeiyu.getDesktopCrownAnchor(now, layout);
+        drawGoldenCrown2D(ctx, anchor.x, anchor.y - 8, anchor.tilt, this.elapsed * 2.2, 0.92);
+      }
       ctx.restore();
 
       // Layer 2: Mini mouse & mechanical keyboard (slide & fade cleanly away in Edge Peek Mode)
@@ -5109,10 +5396,48 @@ export class KuroCatEngine {
       return;
     }
 
-    // Layer 1: Desk peripherals (Plan A flat-on-desk 2D Gamepad OR Mini mouse / drawing tablet & mechanical keyboard!)
+    // Layer 1: Desk peripherals (OR 2D Fishing wooden pier + pond when Fishing2DHook is active!)
     // Drawn in Layer 1 BEFORE drawTail (Layer 2) & drawPaw (Layer 4) so BOTH paws and the 3rd-hand tail render cleanly ON TOP!
     const peekP = Math.max(0, Math.min(1, this.peekAmount));
-    if (peekP < 0.78) {
+    const fishing2dScene = Boolean(this.fishing2dHook && !this.treatActive);
+    const fishing2dActive = Boolean(fishing2dScene && !this.privacyMode);
+    let fishingRc: Fishing2DRenderContext | null = null;
+    if (fishing2dScene && this.fishing2dHook) {
+      const catShiftY = (this.fishing2dHook.catOffsetY ?? 0) + (this.fishing2dPose?.hopY ?? 0);
+      const headCenter = this.spinePoint(0.24, breath);
+      const crownRelY = this.spinePoint(0.11, breath).y - headCenter.y;
+      const hcx = headCenter.x + purrShift;
+      const hcy = headCenter.y;
+      const crownPt = {
+        x: hcx - crownRelY * Math.sin(this.headTilt),
+        y: hcy + crownRelY * Math.cos(this.headTilt),
+      };
+      const lSh = this.getLiveShoulder(this.leftPaw, breath);
+      const rSh = this.getLiveShoulder(this.rightPaw, breath);
+      fishingRc = {
+        ctx,
+        logicalW: this.logicalW,
+        logicalH: this.logicalH,
+        isDaFeiYu: false,
+        catCenterX: this.catCenterX,
+        catBaseY: this.catBaseY,
+        catShiftY,
+        headX: hcx,
+        headY: hcy,
+        crownX: crownPt.x,
+        crownY: crownPt.y,
+        headTilt: this.headTilt,
+        faceTurnX: this.faceTurnX,
+        leftShoulder: lSh,
+        rightShoulder: rSh,
+        breath,
+        dt: this.lastDt,
+        drawArm: (side, sx, sy, px, py, squash = 0) => {
+          this.drawPlumpCatArm(ctx, side, sx, sy, px, py, squash, true);
+        },
+      };
+      this.fishing2dHook.drawBackground(fishingRc);
+    } else if (peekP < 0.78) {
       if (this.gamepadActive) {
         this.drawGamepad2D(ctx, peekP);
       } else {
@@ -5134,7 +5459,10 @@ export class KuroCatEngine {
 
     // Apply Edge-Peek transform to cat + paws + FX so ONLY the cat head & gripping paws peek cleanly from the screen border!
     ctx.save();
-    if (peekP > 0.004) {
+    if (fishingRc && fishingRc.catShiftY !== 0) {
+      ctx.translate(0, fishingRc.catShiftY);
+    }
+    if (peekP > 0.004 && !fishingRc) {
       const { tx, ty, rot, pivotX, pivotY } = this.peekTransform;
       ctx.translate(pivotX + tx, pivotY + ty);
       ctx.rotate(rot);
@@ -5144,7 +5472,7 @@ export class KuroCatEngine {
     // Layer 2: Plush cat tail (tucks away cleanly when peeking from edge!)
     if (peekP < 0.55) {
       ctx.save();
-      if (peekP > 0.02) ctx.globalAlpha = Math.max(0, 1 - peekP * 1.9);
+      if (peekP > 0.02 && !fishingRc) ctx.globalAlpha = Math.max(0, 1 - peekP * 1.9);
       this.drawTail(ctx);
       ctx.restore();
     }
@@ -5163,6 +5491,7 @@ export class KuroCatEngine {
       this.nameTag2d.drawCollarTag(ctx, neckPt.x + purrShift, neckPt.y, 52 * chub, this.headTilt);
     };
     const pawsCoverCollar =
+      fishing2dActive ||
       (this.privacyMode && peekP < 0.25) ||
       this.leftPaw.mode === 'privacy' ||
       this.rightPaw.mode === 'privacy' ||
@@ -5174,31 +5503,47 @@ export class KuroCatEngine {
       drawCollarNameTag();
     }
 
-    // Layer 4: True-scale velvety cat paws (tapered idle legs / Plan A gamepad paws / edge-gripping peek paws / poking / grooming / hugging Churu treat!)
-    if (!this.gamepadActive && this.tabletActive && peekP < 0.78) {
-      this.drawTabletStylus(ctx, peekP);
+    if (fishing2dActive && fishingRc && this.fishing2dHook) {
+      this.fishing2dHook.drawHeadOverlay?.(fishingRc);
+      this.fishing2dHook.drawForeground(fishingRc);
+    } else {
+      // Layer 4: True-scale velvety cat paws (tapered idle legs / Plan A gamepad paws / edge-gripping peek paws / poking / grooming / hugging Churu treat / covering eyes in privacy mode!)
+      if (!fishingRc && !this.gamepadActive && this.tabletActive && peekP < 0.78) {
+        this.drawTabletStylus(ctx, peekP);
+      }
+      if (!fishingRc && this.treatPopScale > 0.01 && peekP < 0.35) {
+        this.drawTreatStick2D(ctx);
+      }
+      this.drawPaw(ctx, this.leftPaw, breath);
+      this.drawPaw(ctx, this.rightPaw, breath);
     }
-    if (this.treatPopScale > 0.01 && peekP < 0.35) {
-      this.drawTreatStick2D(ctx);
-    }
-    this.drawPaw(ctx, this.leftPaw, breath);
-    this.drawPaw(ctx, this.rightPaw, breath);
 
     if (!pawsCoverCollar) {
       drawCollarNameTag();
     }
 
     // Layer 4.5: Alive cat comic FX (anger 💢 mark, tail-slam starburst & dust puffs, sleepy Zzz, chin hearts, groom sparkles)
-    this.drawCatAliveFx(ctx, performance.now(), breath);
+    if (!fishingRc) {
+      if (this.crownVisible && !this.privacyMode && !this.treatActive && peekP < 0.35) {
+        const headCenter = this.spinePoint(0.24, breath);
+        const crownRelY = this.spinePoint(0.11, breath).y - headCenter.y;
+        const hcx = headCenter.x + purrShift;
+        const hcy = headCenter.y;
+        const cx = hcx - crownRelY * Math.sin(this.headTilt);
+        const cy = hcy + crownRelY * Math.cos(this.headTilt);
+        drawGoldenCrown2D(ctx, cx, cy - 10, this.headTilt, this.elapsed * 2.2, 0.95);
+      }
+      this.drawCatAliveFx(ctx, performance.now(), breath);
+    }
     ctx.restore();
 
     // Layer 4.8: Screen-edge-aligned 2D gripping paws hugging flush around the vertical left/right screen border!
-    if (peekP > 0.22) {
+    if (peekP > 0.22 && !fishingRc) {
       this.drawScreenEdgePeekPaws(ctx, peekP);
     }
 
-    // Layer 5: Organic bouncing 3D keycap bubbles & crisp mouse click badges (hidden while peeking or holding gamepad)
-    if (this.showKeyBubbles && !this.privacyMode && !this.gamepadActive && peekP < 0.4) {
+    // Layer 5: Organic bouncing 3D keycap bubbles & crisp mouse click badges (hidden while peeking, fishing, or holding gamepad)
+    if (this.showKeyBubbles && !this.privacyMode && !this.gamepadActive && !fishingRc && peekP < 0.4) {
       this.drawKeyBubbles(ctx);
       this.drawMouseBadges(ctx);
     }
@@ -5787,7 +6132,7 @@ export class KuroCatEngine {
     const leftPts: Vec2[] = [];
     const rightPts: Vec2[] = [];
     const scruffSlim = Math.min(1, this.scruffAmount) * 0.14;
-    const bellySwell = 1 + this.typingHunch * 0.04 + this.sleepAmount * 0.085 - scruffSlim;
+    const bellySwell = 1 + this.sleepAmount * 0.085 - scruffSlim;
     const headCenter = this.spinePoint(0.24, breath);
     const hcx = headCenter.x + purrShift;
     const hcy = headCenter.y;
@@ -8576,7 +8921,7 @@ export class KuroCatEngine {
     const leftPts: Vec2[] = [];
     const rightPts: Vec2[] = [];
     const scruffSlim = Math.min(1, this.scruffAmount) * 0.14;
-    const bellySwell = 1 + this.typingHunch * 0.04 + this.sleepAmount * 0.085 - scruffSlim;
+    const bellySwell = 1 + this.sleepAmount * 0.085 - scruffSlim;
     const headCenter = this.spinePoint(0.24, breath);
     const hcx = headCenter.x + purrShift;
     const hcy = headCenter.y;

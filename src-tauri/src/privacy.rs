@@ -1789,6 +1789,9 @@ mod win_impl {
     }
 
     pub fn is_focused_password_field(mut uia: Option<&mut UiaDetector>) -> bool {
+        if crate::input_hook::is_windows_display_sleeping() {
+            return false;
+        }
         let snap = inspect_win32_focus();
         let own_pid = std::process::id();
         let now = Instant::now();
@@ -3194,6 +3197,9 @@ mod linux_impl {
     }
 
     pub fn is_focused_password_field() -> bool {
+        if crate::input_hook::is_linux_display_sleeping() {
+            return false;
+        }
         ensure_atspi_listener_started();
         if ATSPI_PWD_FOCUSED.load(Ordering::Relaxed) {
             return true;
