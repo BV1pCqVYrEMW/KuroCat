@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { DEFAULT_TAIL_KEY_IDS, type KeyboardOrientation, type TailKeyMode } from './tailKeyTypes';
 import { DEFAULT_BUILTIN_CATS, type CatSkinConfig } from './catSkins';
+import { loadSoundManifest, type SoundPackEntry } from './soundPacks';
 import {
   isNameTagMaterial,
   resolveCatNameTagEntry,
@@ -64,6 +65,7 @@ interface AppSettings {
   liveChromaColor?: 'blue' | 'green' | 'magenta';
   liveHidePet?: boolean;
   renderMode?: '2d' | '3d' | 'live2d';
+  live2dModel?: string;
   soundPack?: string;
   collarColor?: 'none' | 'red' | 'blue' | 'pink' | 'green';
   catNameTags?: CatNameTagMap;
@@ -898,6 +900,16 @@ function syncUI(): void {
       : 'none';
   document.querySelectorAll<HTMLButtonElement>('[data-rendermode]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.rendermode === renderMode);
+  const live2dModelRowEl = document.getElementById('live2d-model-row');
+  if (live2dModelRowEl) live2dModelRowEl.classList.toggle('hidden', renderMode !== 'live2d');
+  void refreshPackOptions();
+  const soundSelectEl = document.getElementById('sound-pack-select') as HTMLSelectElement | null;
+  if (soundSelectEl) soundSelectEl.value = (settings.soundPack || '').trim();
+  const live2dSelectEl = document.getElementById('live2d-model-select') as HTMLSelectElement | null;
+  if (live2dSelectEl) {
+    const wanted = (settings.live2dModel || '').trim();
+    if (wanted) live2dSelectEl.value = wanted;
+  }
   });
   document.querySelectorAll<HTMLButtonElement>('[data-collar]').forEach((btn) => {
     const isActive = btn.dataset.collar === collarColor;
@@ -1004,6 +1016,57 @@ function syncUI(): void {
   }
 }
 
+let soundPackEntries: SoundPackEntry[] = [];
+let live2dModelEntries: { id: string; displayName: string }[] = [];
+let packOptionsLoaded = false;
+
+async function refreshPackOptions(): Promise<void> {
+  if (packOptionsLoaded) return;
+  packOptionsLoaded = true;
+  try {
+    soundPackEntries = await loadSoundManifest();
+  } catch {
+    soundPackEntries = [];
+  }
+  try {
+    const res = await fetch('models/manifest.json', { cache: 'no-store' });
+    if (res.ok) {
+      const parsed = (await res.json()) as { models?: { id: string; displayName?: string }[] };
+      live2dModelEntries = Array.isArray(parsed.models)
+        ? parsed.models.map((m) => ({ id: m.id, displayName: m.displayName || m.id }))
+        : [];
+    }
+  } catch {
+    live2dModelEntries = [];
+  }
+  const soundSelect = document.getElementById('sound-pack-select') as HTMLSelectElement | null;
+  if (soundSelect) {
+    soundSelect.innerHTML = '';
+    const builtin = document.createElement('option');
+    builtin.value = '';
+    builtin.textContent = t('menu.sound_pack_builtin');
+    soundSelect.appendChild(builtin);
+    for (const entry of soundPackEntries) {
+      const opt = document.createElement('option');
+      opt.value = entry.id;
+      opt.textContent = entry.displayName || entry.id;
+      soundSelect.appendChild(opt);
+    }
+    soundSelect.value = (settings.soundPack || '').trim();
+  }
+  const modelSelect = document.getElementById('live2d-model-select') as HTMLSelectElement | null;
+  if (modelSelect) {
+    modelSelect.innerHTML = '';
+    for (const entry of live2dModelEntries) {
+      const opt = document.createElement('option');
+      opt.value = entry.id;
+      opt.textContent = entry.displayName;
+      modelSelect.appendChild(opt);
+    }
+    const wanted = (settings.live2dModel || '').trim();
+    modelSelect.value = wanted && live2dModelEntries.some((m) => m.id === wanted) ? wanted : (live2dModelEntries[0]?.id || '');
+  }
+}
 async function applySettingsPatch(patch: Partial<AppSettings>): Promise<void> {
   const seq = ++settingsPatchSeq;
   settings = { ...settings, ...patch };
@@ -1878,6 +1941,16 @@ async function bootstrap(): Promise<void> {
   }
 
   document.getElementById('btn-close-menu')?.addEventListener('click', () => closeMenu());
+
+document.getElementById('sound-pack-select')?.addEventListener('change', (e) => {
+  const value = (e.target as HTMLSelectElement).value;
+  void applySettingsPatch({ soundPack: value });
+});
+
+document.getElementById('live2d-model-select')?.addEventListener('change', (e) => {
+  const value = (e.target as HTMLSelectElement).value;
+  void applySettingsPatch({ live2dModel: value });
+});
 
   if (btnPauseHotkeyEl) {
     btnPauseHotkeyEl.addEventListener('click', (e) => {
