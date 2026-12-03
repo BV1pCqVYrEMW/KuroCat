@@ -1,4 +1,11 @@
 {
   "version": 1,
-  "packs": []
+  "packs": [
+    {
+      "id": "demo",
+      "displayName": "示例音效（Demo）",
+      "path": "sounds/demo/pack.json",
+      "slotCount": 21
+    }
+  ]
 }

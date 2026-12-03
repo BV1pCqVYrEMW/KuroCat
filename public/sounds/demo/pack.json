@@ -1,0 +1,72 @@
+{
+  "version": 1,
+  "id": "demo",
+  "displayName": "示例音效（Demo）",
+  "gain": 1,
+  "rate": 1,
+  "slots": {
+    "backspace": {
+      "file": "slot-backspace.wav"
+    },
+    "enter_up": {
+      "file": "slot-enter_up.wav"
+    },
+    "enter": {
+      "file": "slot-enter.wav"
+    },
+    "k0": {
+      "file": "slot-k0.wav"
+    },
+    "k1": {
+      "file": "slot-k1.wav"
+    },
+    "k2": {
+      "file": "slot-k2.wav"
+    },
+    "k3": {
+      "file": "slot-k3.wav"
+    },
+    "k4": {
+      "file": "slot-k4.wav"
+    },
+    "k5": {
+      "file": "slot-k5.wav"
+    },
+    "k6": {
+      "file": "slot-k6.wav"
+    },
+    "k7": {
+      "file": "slot-k7.wav"
+    },
+    "mouse_down0": {
+      "file": "slot-mouse_down0.wav"
+    },
+    "mouse_down1": {
+      "file": "slot-mouse_down1.wav"
+    },
+    "mouse_up0": {
+      "file": "slot-mouse_up0.wav"
+    },
+    "space_up": {
+      "file": "slot-space_up.wav"
+    },
+    "space0": {
+      "file": "slot-space0.wav"
+    },
+    "space1": {
+      "file": "slot-space1.wav"
+    },
+    "up0": {
+      "file": "slot-up0.wav"
+    },
+    "up1": {
+      "file": "slot-up1.wav"
+    },
+    "up2": {
+      "file": "slot-up2.wav"
+    },
+    "up3": {
+      "file": "slot-up3.wav"
+    }
+  }
+}
