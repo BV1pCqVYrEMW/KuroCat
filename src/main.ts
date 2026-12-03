@@ -36,6 +36,9 @@ import {
   type KeySpec,
 } from './keyboardLayout';
 import type { CollarColorId, KuroCatEngine3D } from './catEngine3d';
+import type { Live2DPet } from './live2dPet';
+import type { Live2DModelEntry } from './live2dTypes';
+import { loadSoundManifest, loadSoundPack, type SoundPackEntry } from './soundPacks';
 import type { HandoverStageGeometry, HandoverStageHost } from './handoverStage';
 import { TREAT_FLAVORS, type TreatFlavor, type TreatStatusSnapshot } from './treatTypes';
 import {
@@ -50,7 +53,7 @@ import {
   t,
 } from './i18n';
 
-type DesktopRenderMode = '2d' | '3d';
+type DesktopRenderMode = '2d' | '3d' | 'live2d';
 type HeadphoneMode = 'auto' | 'on' | 'off';
 
 interface AppSettings {
@@ -89,6 +92,8 @@ interface AppSettings {
   liveChromaColor?: 'blue' | 'green' | 'magenta';
   liveHidePet?: boolean;
   renderMode?: DesktopRenderMode;
+  live2dModel?: string;
+  soundPack?: string;
   collarColor?: CollarColorId;
   catNameTags?: CatNameTagMap;
   headphoneMode?: HeadphoneMode;
@@ -214,6 +219,8 @@ let settings: AppSettings = {
   liveChromaColor: 'blue',
   liveHidePet: false,
   renderMode: '3d',
+  live2dModel: '',
+  soundPack: '',
   collarColor: 'none',
   catNameTags: {},
   headphoneMode: 'off',
@@ -229,6 +236,7 @@ let settings: AppSettings = {
 let catList: CatSkinConfig[] = [...DEFAULT_BUILTIN_CATS];
 
 const canvas = document.getElementById('pet-canvas') as HTMLCanvasElement;
+const canvasLive2d = document.getElementById('pet-canvas-live2d') as HTMLCanvasElement;
 let canvas3d = document.getElementById('pet-canvas-3d') as HTMLCanvasElement;
 let canvas3dMouseDownListener: ((e: MouseEvent) => void) | null = null;
 let canvas3dMouseMoveListener: ((e: MouseEvent) => void) | null = null;
@@ -529,6 +537,154 @@ let gameActive = false;
 let gpuEcoActive = false;
 let tabletActive = false;
 let gamepadActive = false;
+
+// --- Live2D (VTube Studio / Cubism 4) overlay ---------------------------------
+// Lazy-loaded so 2D/3D users never pay the pixi/live2d bundle cost. When active the
+// 2D canvas keeps owning pointer interactions (kept transparent), and the Live2D
+// canvas is painted on top with pointer-events: none.
+let live2dPet: Live2DPet | null = null;
+let loadingLive2dPromise: Promise<Live2DPet | null> | null = null;
+let live2dUnavailable = false;
+let live2dModelList: Live2DModelEntry[] = [];
+let lastAgentStatus: string = 'idle';
+
+
+// --- Key/mouse sound packs -----------------------------------------------------
+let soundPackEntries: SoundPackEntry[] = [];
+let appliedSoundPackId: string | null = null;
+
+function syncSoundPackSelect(): void {
+  const select = document.getElementById('sound-pack-select') as HTMLSelectElement | null;
+  if (!select) return;
+  const signature = soundPackEntries.map((entry) => entry.id + ':' + entry.displayName).join('|');
+  if (select.dataset.signature !== signature) {
+    select.dataset.signature = signature;
+    select.innerHTML = '';
+    const builtin = document.createElement('option');
+    builtin.value = '';
+    builtin.textContent = t('menu.sound_pack_builtin');
+    select.appendChild(builtin);
+    for (const entry of soundPackEntries) {
+      const opt = document.createElement('option');
+      opt.value = entry.id;
+      opt.textContent = entry.displayName || entry.id;
+      select.appendChild(opt);
+    }
+  }
+  const wanted = (settings.soundPack || '').trim();
+  select.value = wanted && soundPackEntries.some((entry) => entry.id === wanted) ? wanted : '';
+}
+
+async function applySoundPackSetting(force = false): Promise<void> {
+  const wanted = (settings.soundPack || '').trim();
+  if (!force && appliedSoundPackId === wanted) {
+    syncSoundPackSelect();
+    return;
+  }
+  appliedSoundPackId = wanted;
+  if (!wanted) {
+    catAudio.setSoundPack('', null);
+    syncSoundPackSelect();
+    return;
+  }
+  const slots = await loadSoundPack(wanted);
+  if (!slots) {
+    catAudio.setSoundPack('', null);
+    appliedSoundPackId = '';
+    syncSoundPackSelect();
+    showUpdateToast(t('toast.sound_pack_failed'), { autoHideMs: 3400, kind: 'transient' });
+    return;
+  }
+  catAudio.setSoundPack(wanted, slots);
+  syncSoundPackSelect();
+}
+
+async function ensureSoundPackList(): Promise<void> {
+  if (soundPackEntries.length) return;
+  soundPackEntries = await loadSoundManifest();
+  syncSoundPackSelect();
+}
+function wantsLive2DNow(): boolean {
+  return settings.renderMode === 'live2d' && settings.catBreed !== 'dafeiyu' && !isWin7Ulw;
+}
+
+function ensureLive2DPet(): Promise<Live2DPet | null> {
+  if (live2dPet) return Promise.resolve(live2dPet);
+  if (loadingLive2dPromise) return loadingLive2dPromise;
+  const preferred = (settings.live2dModel || '').trim() || undefined;
+  loadingLive2dPromise = import('./live2dPet')
+    .then(async ({ Live2DPet: Live2DPetCtor }) => {
+      if (live2dPet) return live2dPet;
+      const created = await Live2DPetCtor.create(canvasLive2d, preferred);
+      created.setTapHandler(() => created.playRandomInteraction());
+      live2dPet = created;
+      canvasLive2d.classList.remove('hidden');
+      try {
+        live2dModelList = await Live2DPetCtor.listModels();
+      } catch {
+        live2dModelList = [];
+      }
+      if (lastAgentStatus) created.setStatus(lastAgentStatus as never);
+      return created;
+    })
+    .catch((err) => {
+      console.warn('[KuroCat-Live2D] unavailable, falling back to 2D:', err);
+      live2dUnavailable = true;
+      return null;
+    })
+    .finally(() => {
+      loadingLive2dPromise = null;
+    });
+  return loadingLive2dPromise;
+}
+
+function syncLive2DModelSelect(): void {
+  const select = document.getElementById('live2d-model-select') as HTMLSelectElement | null;
+  if (!select) return;
+  const entries = live2dModelList;
+  if (!entries.length) return;
+  const current = (settings.live2dModel || '').trim();
+  const signature = entries.map((entry) => entry.id + ':' + entry.displayName).join('|');
+  if (select.dataset.signature !== signature) {
+    select.dataset.signature = signature;
+    select.innerHTML = '';
+    for (const entry of entries) {
+      const opt = document.createElement('option');
+      opt.value = entry.id;
+      opt.textContent = entry.displayName || entry.id;
+      select.appendChild(opt);
+    }
+  }
+  if (current && entries.some((entry) => entry.id === current)) {
+    select.value = current;
+  } else if (entries[0]) {
+    select.value = entries[0].id;
+  }
+}
+
+function applyRenderModeVisuals(): void {
+  const live2d = wantsLive2DNow();
+  document.body.classList.toggle('render-live2d', live2d);
+  const modelRow = document.getElementById('live2d-model-row');
+  if (modelRow) modelRow.classList.toggle('hidden', !live2d);
+  if (!live2d) {
+    canvasLive2d.classList.add('hidden');
+    return;
+  }
+  canvasLive2d.classList.remove('hidden');
+  void ensureLive2DPet().then((pet) => {
+    if (pet) {
+      pet.layout();
+      syncLive2DModelSelect();
+      return;
+    }
+    if (settings.renderMode === 'live2d' && !live2dUnavailable) return;
+    if (settings.renderMode !== 'live2d') return;
+    void applySettingsPatch({ renderMode: '2d' });
+    showUpdateToast('Live2D 引擎不可用，已回退 2D', { autoHideMs: 3200, kind: 'transient' });
+  });
+}
+
 
 const MIN_BUBBLE_STAGE_W_LOG = 280;
 
@@ -1002,6 +1158,7 @@ function shouldUseGamepadNow(): boolean {
 function wants3DNow(): boolean {
   return (
     settings.renderMode !== '2d' &&
+    settings.renderMode !== 'live2d' &&
     settings.catBreed !== 'dafeiyu' &&
     !tailPickerOpen &&
     !isWin7Ulw &&
@@ -1184,6 +1341,7 @@ function ensureEngine2D(): Promise<KuroCatEngine | null> {
 }
 
 function activateRenderEngine(): void {
+  applyRenderModeVisuals();
   const want3d = wants3DNow();
   if (!want3d) {
     cancelPending2dDispose();
@@ -1534,7 +1692,12 @@ function syncMenuUI(): void {
     }
     renderBreedPills();
 
-    const renderMode: DesktopRenderMode = settings.renderMode === '2d' ? '2d' : '3d';
+    const renderMode: DesktopRenderMode =
+    settings.renderMode === '2d'
+      ? '2d'
+      : settings.renderMode === 'live2d'
+        ? 'live2d'
+        : '3d';
     menuEl.querySelectorAll<HTMLButtonElement>('[data-rendermode]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.rendermode === renderMode);
     });
@@ -1714,6 +1877,7 @@ function syncMenuUI(): void {
   catAudio.setEnabled(settings.soundEnabled);
   catAudio.setIdlePurrEnabled(Boolean(settings.idlePurrEnabled));
   catAudio.setTypingSoundEnabled(Boolean(settings.typingSoundEnabled));
+  void ensureSoundPackList().then(() => applySoundPackSetting());
   activateRenderEngine();
   if (tailPickerOpen) syncTailPickerSelection();
   scheduleAgentBubbleLayout();
@@ -1906,7 +2070,7 @@ async function confirmTailPicker(): Promise<void> {
 }
 
 async function applySettingsPatch(patch: Partial<AppSettings>): Promise<void> {
-  if (patch.renderMode === '3d') {
+  if (patch.renderMode === '3d' || patch.renderMode === 'live2d') {
     webgl3dUnavailable = false;
   }
   const seq = ++settingsPatchSeq;
@@ -2696,6 +2860,7 @@ async function bootstrap(): Promise<void> {
         ? engine3d.onCatTapAtClientPoint(clientX, clientY)
         : engine?.onCatTapAtClientPoint(clientX, clientY) ?? null;
     if (zone && !privacyActive) {
+      live2dPet?.playRandomInteraction();
       syncPetInteractionToLive({ kind: 'tap', zone });
     }
   };
@@ -2876,6 +3041,9 @@ async function bootstrap(): Promise<void> {
 
   await listen<AgentCompanionEvent>('kuro-agent-event', (ev) => {
     agentCompanion.handleEvent(ev.payload);
+    const rawStatus = String(ev.payload?.status || '').toLowerCase();
+    if (rawStatus) lastAgentStatus = rawStatus;
+    live2dPet?.handleAgentEvent(ev.payload);
   });
 
   await listen<PetInteractionEvent>('kuro-pet-interaction', (ev) => {
@@ -3681,6 +3849,25 @@ async function bootstrap(): Promise<void> {
   };
 
   bindInlineMenuActionListeners = () => {
+    const soundPackSelectEl = document.getElementById('sound-pack-select') as HTMLSelectElement | null;
+    if (soundPackSelectEl && soundPackSelectEl.dataset.bound !== '1') {
+      soundPackSelectEl.dataset.bound = '1';
+      soundPackSelectEl.addEventListener('change', () => {
+        void applySettingsPatch({ soundPack: soundPackSelectEl.value });
+      });
+    }
+    const live2dSelectEl = document.getElementById('live2d-model-select') as HTMLSelectElement | null;
+    if (live2dSelectEl && live2dSelectEl.dataset.bound !== '1') {
+      live2dSelectEl.dataset.bound = '1';
+      live2dSelectEl.addEventListener('change', () => {
+        const nextId = live2dSelectEl.value;
+        if (!nextId) return;
+        live2dPet?.destroy();
+        live2dPet = null;
+        canvasLive2d.classList.add('hidden');
+        void applySettingsPatch({ live2dModel: nextId });
+      });
+    }
   nameTagSwitch?.addEventListener('change', () => {
     const id = settings.catBreed || 'black';
     const cat = catList.find((c) => c.id === id);
@@ -3802,7 +3989,7 @@ async function bootstrap(): Promise<void> {
     }
 
     const renderModeAttr = target.dataset.rendermode;
-    if (renderModeAttr === '2d' || renderModeAttr === '3d') {
+    if (renderModeAttr === '2d' || renderModeAttr === '3d' || renderModeAttr === 'live2d') {
       void applySettingsPatch({ renderMode: renderModeAttr });
       return;
     }

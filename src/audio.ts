@@ -2,6 +2,7 @@ import purrMp3Url from './assets/audio/purr.mp3?url';
 import tailPokeYowlMp3Url from './assets/audio/tail_poke_yowl.mp3?url';
 import handoverYowlMp3Url from './assets/audio/handover_yowl.mp3?url';
 import siameseYowl from './handoverLite/yowl.json';
+import type { SoundPackSlot, SoundPackSlots } from './soundPacks';
 
 export type TypingSoundSlot =
   | 'k0'
@@ -41,9 +42,6 @@ const TYPING_SOUND_URLS = import.meta.glob<string>('./assets/audio/typing/*.mp3'
   query: '?url',
 });
 
-function getTypingSoundUrl(slot: TypingSoundSlot): string | undefined {
-  return TYPING_SOUND_URLS[`./assets/audio/typing/${slot}.mp3`];
-}
 
 class CatAudio {
   private ctx: AudioContext | null = null;
@@ -94,6 +92,8 @@ class CatAudio {
   private keyDownIndex = 0;
   private keyUpIndex = 0;
   private spaceIndex = 0;
+  private soundPackId = '';
+  private soundPackSlots = new Map<TypingSoundSlot, SoundPackSlot>();
 
   private getEffectiveVolume(): number {
     return this.muted ? 0 : this.masterVolume;
@@ -179,6 +179,35 @@ class CatAudio {
       this.setPurrIntensity(0, 'knead');
     }
     this.teardownIfAllSilent();
+  }
+
+  private getTypingSoundUrl(slot: TypingSoundSlot): string | undefined {
+    const custom = this.soundPackSlots.get(slot);
+    if (custom?.url) return custom.url;
+    return TYPING_SOUND_URLS['./assets/audio/typing/' + slot + '.mp3'];
+  }
+
+  /** Swap the key/mouse sound pack; missing slots fall back to bundled sounds. */
+  public setSoundPack(packId: string, slots: SoundPackSlots | null): void {
+    const nextId = String(packId || '');
+    if (this.soundPackId === nextId) return;
+    this.soundPackId = nextId;
+    this.soundPackSlots.clear();
+    if (nextId && slots) {
+      for (const [slot, value] of Object.entries(slots)) {
+        if (!value || !value.url) continue;
+        this.soundPackSlots.set(slot as TypingSoundSlot, value);
+      }
+    }
+    this.typingBuffers = null;
+    this.typingDecodePromise = null;
+    this.typingDecodeFailedCtx = null;
+    this.typingDecodeRetryAfterMs = 0;
+    if (this.typingSoundEnabled) this.prewarmTypingBuffers();
+  }
+
+  public getSoundPackId(): string {
+    return this.soundPackId;
   }
 
   public setTypingSoundEnabled(enabled: boolean): void {
@@ -849,7 +878,7 @@ class CatAudio {
         ALL_TYPING_SLOTS.map(async (slot) => {
           if (this.ctx !== targetCtx || !this.typingSoundEnabled) return;
           try {
-            const url = getTypingSoundUrl(slot);
+            const url = this.getTypingSoundUrl(slot);
             if (!url) return;
             const ab = await CatAudio.fetchAudioArrayBuffer(url);
             const decoded = await CatAudio.decodeAudioBuffer(targetCtx, ab);
@@ -899,13 +928,16 @@ class CatAudio {
       }
       const buf = this.typingBuffers.get(slot);
       if (!buf) return;
+      const slotCfg = this.soundPackSlots.get(slot);
+      const slotGain = slotCfg?.gain ?? 1;
+      const slotRate = slotCfg?.rate ?? 1;
 
       const src = ctx.createBufferSource();
       src.buffer = buf;
-      src.playbackRate.value = playbackRate;
+      src.playbackRate.value = playbackRate * slotRate;
 
       const gainNode = ctx.createGain();
-      gainNode.gain.value = gain;
+      gainNode.gain.value = gain * slotGain;
 
       let panNode: StereoPannerNode | null = null;
       const clampedPan = Number.isFinite(pan) ? Math.max(-0.38, Math.min(0.38, pan)) : 0;

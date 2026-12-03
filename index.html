@@ -4,11 +4,13 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>KuroCat</title>
+    <script src="/vendor/live2dcubismcore.min.js"></script>
   </head>
   <body>
     <div id="pet-stage" class="pet-stage">
       <canvas id="pet-canvas"></canvas>
       <canvas id="pet-canvas-3d" class="hidden"></canvas>
+      <canvas id="pet-canvas-live2d" class="hidden"></canvas>
     </div>
     <div id="agent-bubble" class="agent-bubble-stack hidden" role="status" aria-live="polite"></div>
 
@@ -73,7 +75,12 @@
         <div class="kb-pills">
           <button class="kb-pill active" data-rendermode="3d" data-i18n="menu.render_3d" type="button">✨ 3D 立体</button>
           <button class="kb-pill" data-rendermode="2d" data-i18n="menu.render_2d" type="button">🎨 2D 经典</button>
+          <button class="kb-pill" data-rendermode="live2d" data-i18n="menu.render_live2d" type="button">🐋 Live2D</button>
         </div>
+      </div>
+      <div class="menu-scale-row hidden" id="live2d-model-row">
+        <span class="menu-scale-label" data-i18n="menu.live2d_model_label">Live2D 模型</span>
+        <select class="live2d-model-select" id="live2d-model-select" aria-label="Live2D model"></select>
       </div>
       <div class="menu-scale-row" id="collar-row">
         <span class="menu-scale-label" data-i18n="menu.collar_label">3D 项圈铃铛</span>
@@ -185,6 +192,10 @@
         <span data-i18n="menu.toggle_typing_sound">打字键鼠音效</span>
         <span class="menu-check" id="chk-typing-sound"></span>
       </button>
+      <div class="menu-scale-row" id="sound-pack-row">
+        <span class="menu-scale-label" data-i18n="menu.sound_pack_label">键鼠音效包</span>
+        <select class="live2d-model-select" id="sound-pack-select" aria-label="Key/mouse sound pack"></select>
+      </div>
       <button class="menu-item" data-action="toggle-mute">
         <span data-i18n="menu.mute_toggle">静音</span>
         <span class="menu-check" id="chk-mute"></span>

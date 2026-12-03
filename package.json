@@ -9,6 +9,7 @@
     "build": "tsc && vite build",
     "build:linux": "tsc && vite build --config src-kylin/vite.linux.config.ts",
     "build:android-web": "vite build --config android/vite.android.config.ts",
+    "live2d:import": "node scripts/import-live2d-model.mjs",
     "preview": "vite preview",
     "tauri": "tauri",
     "tauri:dev": "tauri dev",
@@ -16,6 +17,8 @@
   },
   "dependencies": {
     "@tauri-apps/api": "^2.2.0",
+    "pixi-live2d-display": "^0.4.0",
+    "pixi.js": "^6.5.10",
     "three": "^0.187.0"
   },
   "devDependencies": {
@@ -24,5 +27,8 @@
     "three-webgl1": "npm:three@^0.162.0",
     "typescript": "^5.7.2",
     "vite": "^6.0.7"
+  },
+  "allowScripts": {
+    "esbuild@0.25.12": true
   }
 }

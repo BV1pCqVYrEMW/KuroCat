@@ -1,0 +1,123 @@
+name: Build KuroCat + Live2D (Windows x64)
+
+# Builds a Windows installer for KuroCat with the generic Live2D renderer.
+#
+# Two modes:
+#  1. upstream_patch (default): fetch upstream qianyiai/KuroCat, apply
+#     patches/live2d/*.patch on top, then build. Use this after upstream
+#     releases new versions - the patch is the only thing to maintain.
+#  2. branch: build this branch as-is (fastest, used for day-to-day work).
+#
+# Model assets (public/models) and the Cubism Core (public/vendor) are part of
+# patches/live2d/live2d.patch, so the workflow is self-contained. Do not publish
+# the model: the author allows free sharing but forbids resale/plagiarism.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Build mode: upstream_patch (apply patch to upstream) or branch (this branch)'
+        type: choice
+        options: [upstream_patch, branch]
+        default: upstream_patch
+      upstream_ref:
+        description: 'Upstream ref (branch/tag/commit) to patch and build'
+        type: string
+        default: main
+      release_tag:
+        description: 'Optional artifact name suffix (e.g. v5.1.8-live2d)'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows-live2d:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Prepare source tree
+        run: |
+          $mode = "${{ inputs.mode }}"
+          if ($mode -eq 'upstream_patch') {
+            git remote add upstream https://github.com/qianyiai/KuroCat.git
+            git fetch --depth=1 upstream "${{ inputs.upstream_ref }}"
+            git checkout --force -B live2d-upstream FETCH_HEAD
+            $patches = Get-ChildItem "patches/live2d/*.patch" | Sort-Object Name
+            foreach ($p in $patches) {
+              Write-Host "Applying $($p.Name)"
+              git apply --3way --binary "$($p.FullName)"
+              if ($LASTEXITCODE -ne 0) {
+                Write-Error "Patch failed: $($p.Name) - rebase patches/live2d against upstream and retry"
+                exit 1
+              }
+            }
+          } else {
+            Write-Host "Building this branch as-is"
+          }
+          node --version
+          npm --version
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Verify Live2D assets are present
+        run: |
+          if (-not (Test-Path "public/models/manifest.json")) { Write-Error "Live2D model manifest missing"; exit 1 }
+          if (-not (Test-Path "public/vendor/live2dcubismcore.min.js")) { Write-Error "Live2D Cubism Core missing"; exit 1 }
+          Get-Content "public/models/manifest.json" -Raw
+
+      - name: Verify optional sound packs manifest
+        run: |
+          if (Test-Path "public/sounds/manifest.json") {
+            $json = Get-Content "public/sounds/manifest.json" -Raw | ConvertFrom-Json
+            Write-Host ("Sound packs: " + ($json.packs | Measure-Object).Count)
+          } else {
+            Write-Host "No sound packs imported (built-in sounds only)"
+          }
+
+      - name: Build frontend (tsc + vite)
+        run: npm run build
+
+      - name: Build Tauri app
+        run: npm run tauri -- build --bundles nsis
+
+      - name: Rename installer
+        run: |
+          $suffix = "${{ inputs.release_tag }}"
+          if ([string]::IsNullOrWhiteSpace($suffix)) { $suffix = "$(Get-Date -Format yyyyMMdd-HHmm)" }
+          $nsis = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          if (-not $nsis) { Write-Error "NSIS installer not found"; exit 1 }
+          $name = "KuroCat-live2d-$suffix-x64-setup.exe"
+          Copy-Item $nsis.FullName $name
+          Get-FileHash $name -Algorithm SHA256 | Format-List
+          "KuroCat installer: $name"
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kurocat-live2d-windows-x64
+          path: KuroCat-live2d-*-x64-setup.exe
+          retention-days: 14

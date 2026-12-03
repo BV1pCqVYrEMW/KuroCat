@@ -63,7 +63,8 @@ interface AppSettings {
   liveCaptureEnabled?: boolean;
   liveChromaColor?: 'blue' | 'green' | 'magenta';
   liveHidePet?: boolean;
-  renderMode?: '2d' | '3d';
+  renderMode?: '2d' | '3d' | 'live2d';
+  soundPack?: string;
   collarColor?: 'none' | 'red' | 'blue' | 'pink' | 'green';
   catNameTags?: CatNameTagMap;
   headphoneMode?: 'auto' | 'on' | 'off';
@@ -886,7 +887,8 @@ function syncUI(): void {
   const activeCat = catList.find((c) => c.id === settings.catBreed) ?? catList[0];
   renderBreedPills();
 
-  const renderMode = settings.renderMode === '2d' ? '2d' : '3d';
+  const renderMode =
+    settings.renderMode === '2d' ? '2d' : settings.renderMode === 'live2d' ? 'live2d' : '3d';
   const collarColor =
     settings.collarColor === 'red' ||
     settings.collarColor === 'blue' ||
@@ -1280,7 +1282,7 @@ async function bootstrap(): Promise<void> {
       }
 
       const renderModeAttr = target.dataset.rendermode;
-      if (renderModeAttr === '2d' || renderModeAttr === '3d') {
+      if (renderModeAttr === '2d' || renderModeAttr === '3d' || renderModeAttr === 'live2d') {
         void applySettingsPatch({ renderMode: renderModeAttr });
         return;
       }
@@ -1770,7 +1772,7 @@ async function bootstrap(): Promise<void> {
     const qBreed = params.get('breed');
     if (qBreed) settings.catBreed = qBreed;
     const qMode = params.get('mode');
-    if (qMode === '2d' || qMode === '3d') settings.renderMode = qMode;
+    if (qMode === '2d' || qMode === '3d' || qMode === 'live2d') settings.renderMode = qMode;
     const qCollar = params.get('collar');
     if (
       qCollar === 'none' ||

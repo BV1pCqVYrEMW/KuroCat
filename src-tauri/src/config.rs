@@ -295,9 +295,21 @@ pub fn default_render_mode() -> String {
     "3d".to_string()
 }
 
+pub fn normalize_sound_pack(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(64)
+        .collect();
+    cleaned
+}
+
 pub fn normalize_render_mode(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "2d" => "2d".to_string(),
+        "live2d" => "live2d".to_string(),
         _ => "3d".to_string(),
     }
 }
@@ -643,6 +655,10 @@ pub struct AppSettings {
     pub live_hide_pet: bool,
     #[serde(default = "default_render_mode")]
     pub render_mode: String,
+    #[serde(default)]
+    pub live2d_model: String,
+    #[serde(default)]
+    pub sound_pack: String,
     #[serde(default = "default_collar_color")]
     pub collar_color: String,
     #[serde(default)]
@@ -711,6 +727,8 @@ impl Default for AppSettings {
             live_chroma_color: default_live_chroma_color(),
             live_hide_pet: false,
             render_mode: default_render_mode(),
+            live2d_model: String::new(),
+            sound_pack: String::new(),
             collar_color: default_collar_color(),
             cat_name_tags: BTreeMap::new(),
             headphone_mode: default_headphone_mode(),
@@ -775,6 +793,7 @@ pub fn load_settings() -> AppSettings {
             parsed.tail_key_mode = normalize_tail_key_mode(&parsed.tail_key_mode);
             parsed.tail_key_ids = normalize_tail_key_ids(&parsed.tail_key_ids);
             parsed.render_mode = normalize_render_mode(&parsed.render_mode);
+            parsed.sound_pack = normalize_sound_pack(&parsed.sound_pack);
             parsed.live_chroma_color = normalize_live_chroma_color(&parsed.live_chroma_color);
             parsed.collar_color = normalize_collar_color(&parsed.collar_color);
             parsed.cat_name_tags = normalize_cat_name_tags(parsed.cat_name_tags);
