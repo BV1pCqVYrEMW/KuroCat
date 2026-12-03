@@ -1,5 +1,9 @@
 import * as PIXI from 'pixi.js';
 import { Live2DModel } from 'pixi-live2d-display/cubism4';
+
+// pixi-live2d-display needs an explicit ticker before any model can update its
+// motion/physics state; without it the model loads but never draws a frame.
+Live2DModel.registerTicker(PIXI.Ticker);
 import type { Live2DManifest, Live2DModelEntry, Live2DNameMap, Live2DStatusKind } from './live2dTypes';
 
 const MANIFEST_URL = 'models/manifest.json';
